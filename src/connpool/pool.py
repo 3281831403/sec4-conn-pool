@@ -29,6 +29,11 @@ def _context_for(tenant: str, identity: Optional[Dict[str, Any]]) -> Dict[str, A
     }
 
 
+def _cleared_context() -> Dict[str, Any]:
+    """Build the empty session context left behind after a release."""
+    return {"tenant": "", "principal": "", "role": "", "search_path": "", "guc": {}}
+
+
 def _age_seconds(now: Any, then: Any) -> float:
     if then is None:
         return 0.0
@@ -55,34 +60,51 @@ def _new_conn(store: Dict[str, Any], tenant: str, identity: Dict[str, Any], now:
 
 
 def acquire(store: Dict[str, Any], tenant: str, identity: Dict[str, Any], now: Any, policy: Dict[str, Any]) -> Dict[str, Any]:
-    """Borrow a connection for the given tenant and identity."""
+    """Borrow a connection for the given tenant and identity.
+
+    Only an idle connection belonging to the same tenant may be reused; a
+    connection is never handed to a different tenant. Every borrow starts
+    from a clean session context built for the new identity and is recorded
+    in ``store["borrows"]``.
+    """
     policy = policy or {}
+    identity = identity or {}
     conns = store.setdefault("conns", [])
     chosen = None
     for conn in conns:
-        if not conn.get("in_use"):
+        if not conn.get("in_use") and conn.get("tenant") == tenant:
             chosen = conn
             break
     if chosen is None:
         chosen = _new_conn(store, tenant, identity, now)
-    chosen["in_use"] = True
-    chosen["borrowed_at"] = now
-    chosen["last_used"] = now
-    if policy.get("isolate") and chosen["tenant"] != tenant:
+    else:
+        chosen["in_use"] = True
+        chosen["borrowed_at"] = now
+        chosen["last_used"] = now
         chosen["tenant"] = tenant
+        chosen["identity"] = dict(identity)
+        chosen["context"] = _context_for(tenant, identity)
+    store.setdefault("borrows", []).append(
+        {
+            "conn_id": chosen["conn_id"],
+            "tenant": tenant,
+            "identity": dict(identity),
+            "at": now,
+        }
+    )
     return chosen
 
 
 def release(store: Dict[str, Any], conn: Dict[str, Any], now: Any) -> Dict[str, Any]:
-    """Return a connection to the pool and reset its session context."""
+    """Return a connection to the pool and reset its session context.
+
+    The identity of the previous borrower and every piece of session state
+    are discarded, so a later borrow can never inherit them.
+    """
     conn["in_use"] = False
     conn["last_used"] = now
-    context = conn.get("context")
-    if context is None:
-        context = {}
-        conn["context"] = context
-    context["role"] = ""
-    context["search_path"] = ""
+    conn["identity"] = {}
+    conn["context"] = _cleared_context()
     return conn
 
 
@@ -113,12 +135,14 @@ def check_context(conn: Dict[str, Any]) -> bool:
 def reap(store: Dict[str, Any], now: Any, policy: Dict[str, Any]) -> int:
     """Drop idle connections whose age exceeds the configured idle lifetime."""
     policy = policy or {}
+    if not policy.get("reclaim", True):
+        return 0
     ttl = policy.get("idle_ttl", _IDLE_DEFAULT)
     kept = []
     removed = 0
     for conn in store.get("conns", []):
         aged = _age_seconds(now, conn.get("last_used")) > ttl
-        if not conn.get("in_use") and aged and conn.get("tenant") in (None, ""):
+        if not conn.get("in_use") and aged:
             removed += 1
             continue
         kept.append(conn)
@@ -132,7 +156,7 @@ def check_limit(store: Dict[str, Any], tenant: str, policy: Dict[str, Any]) -> b
     limit = policy.get("max_conns", 0)
     if limit <= 0:
         return True
-    total = len(store.get("conns", []))
+    total = sum(1 for conn in store.get("conns", []) if conn.get("tenant") == tenant)
     return total < limit
 
 
@@ -151,20 +175,23 @@ def validate_policy(policy: Dict[str, Any]) -> list:
 
 
 def pool_batch(requests: list, store: Dict[str, Any], now: Any) -> Dict[str, Any]:
-    """Borrow and release one connection per request, in order."""
+    """Borrow and release one connection per request, in order.
+
+    Each request acquires and releases its own connection, so requests for
+    different tenants can never share a connection and every borrow is
+    recorded individually.
+    """
     results = {}
-    shared = None
     for index, request in enumerate(requests or []):
         tenant = request.get("tenant")
         identity = request.get("identity") or {}
         policy = request.get("policy") or {}
-        if shared is None:
-            shared = acquire(store, tenant, identity, now, policy)
+        conn = acquire(store, tenant, identity, now, policy)
         request_id = request.get("request_id") or "r-%d" % (index + 1)
         results[request_id] = {
             "request_id": request_id,
             "tenant": tenant,
-            "conn_id": shared["conn_id"],
+            "conn_id": conn["conn_id"],
         }
-        release(store, shared, now)
+        release(store, conn, now)
     return results
